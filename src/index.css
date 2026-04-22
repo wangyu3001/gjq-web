@@ -1,0 +1,130 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 44 27% 93%;
+    --foreground: 348 6% 9%;
+    --card: 44 27% 93%;
+    --card-foreground: 348 6% 9%;
+    --popover: 44 27% 93%;
+    --popover-foreground: 348 6% 9%;
+    --primary: 348 6% 9%;
+    --primary-foreground: 44 27% 93%;
+    --secondary: 40 14% 85%;
+    --secondary-foreground: 348 6% 9%;
+    --muted: 40 14% 85%;
+    --muted-foreground: 348 6% 40%;
+    --accent: 2 42% 45%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 40 10% 80%;
+    --input: 40 10% 80%;
+    --ring: 2 42% 45%;
+    --radius: 0.125rem;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: 'Noto Serif SC', serif;
+    background-color: #F4F1E9;
+    color: #1A1718;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: 'Noto Serif SC', serif;
+    font-weight: 700;
+  }
+}
+
+@layer components {
+  .liquid-glass {
+    background: rgba(255, 255, 255, 0.01);
+    backdrop-filter: blur(6px) saturate(120%);
+    -webkit-backdrop-filter: blur(6px) saturate(120%);
+    border: none;
+    box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.8), 0 8px 32px rgba(0, 0, 0, 0.05);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .liquid-glass::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1.4px;
+    background: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.5) 0%,
+      rgba(255, 255, 255, 0.15) 20%,
+      rgba(255, 255, 255, 0) 40%,
+      rgba(255, 255, 255, 0) 60%,
+      rgba(255, 255, 255, 0.15) 80%,
+      rgba(255, 255, 255, 0.5) 100%
+    );
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+    mix-blend-mode: screen;
+    opacity: 0.3;
+  }
+
+  .liquid-glass::after {
+    content: '';
+    position: absolute;
+    top: -50%;
+    left: -50%;
+    width: 200%;
+    height: 200%;
+    background: radial-gradient(circle, rgba(255, 255, 255, 0.12) 0%, transparent 60%);
+    transform: translate(var(--mouse-x, 0), var(--mouse-y, 0));
+    transition: transform 0.1s linear;
+    pointer-events: none;
+  }
+
+  .font-display {
+    font-family: 'Oranienbaum', serif;
+  }
+
+  .font-serif-cn {
+    font-family: 'Noto Serif SC', serif;
+  }
+
+  .font-sans-cn {
+    font-family: 'Noto Sans SC', sans-serif;
+  }
+}
+
+@layer utilities {
+  .text-ink {
+    color: #1A1718;
+  }
+
+  .text-ink-light {
+    color: rgba(26, 23, 24, 0.6);
+  }
+
+  .text-cinnabar {
+    color: #A8423F;
+  }
+
+  .bg-parchment {
+    background-color: #F4F1E9;
+  }
+
+  .bg-parchment-deep {
+    background-color: #E0DACD;
+  }
+
+  .border-ink {
+    border-color: #1A1718;
+  }
+}
