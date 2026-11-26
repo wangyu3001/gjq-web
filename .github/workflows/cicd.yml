@@ -1,0 +1,922 @@
+name: cicd
+
+on:
+  workflow_dispatch:
+    inputs:
+      action_type:
+        description: "执行操作"
+        type: choice
+        required: true
+        default: build-and-deploy
+        options:
+          - build-only
+          - build-and-deploy
+      deploy_env:
+        description: "部署环境"
+        type: environment
+        required: true
+        default: test
+
+  # push:
+  #   branches:
+  #     - master
+  #   paths-ignore:
+  #     - ".github/workflows/*.yaml"
+
+permissions: read-all
+
+jobs:
+  read-config:
+    name: 读取构建配置
+    if: |
+      github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    runs-on:
+      group: package
+      labels: [self-hosted, aliyun, hk]
+    outputs:
+      deploy-env: ${{ steps.config.outputs.deploy-env }}
+      node-build-enabled: ${{ steps.config.outputs.node-build-enabled }}
+      java-build-enabled: ${{ steps.config.outputs.java-build-enabled }}
+      action-type: ${{ steps.config.outputs.action-type }}
+      should-deploy-job: ${{ steps.config.outputs.should-deploy-job }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v6.0.2
+      # - name: 检查提交信息是否包含当前分支
+      #   if: github.event_name == 'push'
+      #   run: |
+      #     if [[ "${{ github.event.head_commit.message }}" != *"[run ${{ github.ref_name }}]"* ]]; then
+      #       echo "ℹ️ 提交信息未包含 [run ${{ github.ref_name }}]，本次 workflow 已跳过 (exit 78)"
+      #       exit 78
+      #     fi
+      - name: 读取配置文件
+        id: config
+        run: |
+          # 根据环境和分支自动选择配置文件
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            DEPLOY_ENV="${{ github.event.inputs.deploy_env }}"
+            if [ "$DEPLOY_ENV" = "prod" ]; then
+              CONFIG_FILE=".cicd-config-prod.yml"
+            elif [ "$DEPLOY_ENV" = "test" ]; then
+              CONFIG_FILE=".cicd-config-test.yml"
+            elif [ "$DEPLOY_ENV" = "sit" ]; then
+              CONFIG_FILE=".cicd-config-sit.yml"
+            else
+              CONFIG_FILE=".cicd-config-test.yml"
+            fi
+          else
+            BRANCH_NAME="${{ github.ref_name }}"
+            if [ "$BRANCH_NAME" = "main" ]; then
+              CONFIG_FILE=".cicd-config-prod.yml"
+            elif [ "$BRANCH_NAME" = "test" ]; then
+              CONFIG_FILE=".cicd-config-test.yml"
+            else
+              CONFIG_FILE=".cicd-config-test.yml"
+            fi
+          fi
+
+          NODE_BUILD_ENABLED="false"
+          JAVA_BUILD_ENABLED="false"
+          DEPLOY_ENABLED="false"
+
+          if [ -f "$CONFIG_FILE" ]; then
+            NODE_BUILD_ENABLED=$(yq e -r '(.node_build.enabled // .nodejs.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+            NODE_BUILD_ENABLED=${NODE_BUILD_ENABLED:-false}
+            JAVA_BUILD_ENABLED=$(yq e -r '(.mvn_build.enabled // .maven.enabled // .build.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+            JAVA_BUILD_ENABLED=${JAVA_BUILD_ENABLED:-false}
+            DEPLOY_ENABLED=$(yq e -r '.deploy.enabled // "false"' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+            DEPLOY_ENABLED=${DEPLOY_ENABLED:-false}
+          fi
+
+          # workflow_dispatch 时使用用户输入，push 时读取配置文件
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ACTION_TYPE="${{ github.event.inputs.action_type }}"
+            ACTION_TYPE=${ACTION_TYPE:-build-and-deploy}
+            DEPLOY_ENV="${{ github.event.inputs.deploy_env }}"
+            if [ "$ACTION_TYPE" = "build-and-deploy" ]; then
+              SHOULD_DEPLOY_JOB="true"
+            else
+              SHOULD_DEPLOY_JOB="false"
+            fi
+            echo "📝 使用手动输入的环境: $DEPLOY_ENV"
+          else
+            ACTION_TYPE="push"
+            SHOULD_DEPLOY_JOB="$DEPLOY_ENABLED"
+            if [ -f "$CONFIG_FILE" ]; then
+              DEPLOY_ENV=$(yq e -r '.deploy.environment // ""' "$CONFIG_FILE" | tr -d '[:space:]\r')
+              DEPLOY_ENV=${DEPLOY_ENV:-test}
+              echo "📝 从配置文件读取环境: $DEPLOY_ENV"
+            else
+              DEPLOY_ENV="test"
+              echo "⚠️ 配置文件不存在，使用默认环境: $DEPLOY_ENV"
+            fi
+          fi
+          echo "deploy-env=$DEPLOY_ENV" >> "$GITHUB_OUTPUT"
+          echo "action-type=$ACTION_TYPE" >> "$GITHUB_OUTPUT"
+          echo "should-deploy-job=$SHOULD_DEPLOY_JOB" >> "$GITHUB_OUTPUT"
+          echo "node-build-enabled=$NODE_BUILD_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "java-build-enabled=$JAVA_BUILD_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "🌍 Deploy Environment: [$DEPLOY_ENV]"
+          echo "🧭 Action Type: [$ACTION_TYPE]"
+          echo "🚀 Should Deploy Job: [$SHOULD_DEPLOY_JOB]"
+          echo "🧩 Node Build Enabled: [$NODE_BUILD_ENABLED]"
+          echo "☕ Java Build Enabled: [$JAVA_BUILD_ENABLED]"
+
+  node-build:
+    needs: [read-config]
+    name: Node 环境构建
+    if: needs.read-config.result == 'success' && needs.read-config.outputs['node-build-enabled'] == 'true'
+    runs-on:
+      group: package
+      labels: [self-hosted, aliyun, hk]
+    outputs:
+      build-enabled: ${{ steps.node-build-config.outputs.build-enabled }}
+      java-build-enabled: ${{ steps.node-build-config.outputs.java-build-enabled }}
+      image-name: ${{ steps.build-push.outputs.image-full-name }}
+      image-tag: ${{ steps.set-tag.outputs.image-tag }}
+      should-deploy: ${{ steps.build-config.outputs.should-deploy }}
+      helm-enabled: ${{ steps.build-config.outputs.helm-enabled }}
+      kubectl-enabled: ${{ steps.build-config.outputs.kubectl-enabled }}
+      deploy-env: ${{ needs.read-config.outputs['deploy-env'] }}
+    steps:
+      - name: 清空工作区目录
+        run: rm -rf ${{ github.workspace }}/{*,.[!.]*,..?*}
+
+      - name: 重新拉代码
+        uses: actions/checkout@v6.0.2
+        with:
+          clean: true
+
+      - name: 读取 Node 构建配置
+        id: node-build-config
+        run: |
+          set -euo pipefail
+
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          NODE_BUILD_ENABLED=$(yq e -r '(.node_build.enabled // .nodejs.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          NODE_BUILD_ENABLED=${NODE_BUILD_ENABLED:-false}
+          NODE_VERSION=$(yq e -r '.nodejs.version // ""' "$CONFIG_FILE" | tr -d '[:space:]\r')
+          NODE_VERSION=${NODE_VERSION#v}
+          JAVA_BUILD_ENABLED=$(yq e -r '(.mvn_build.enabled // .maven.enabled // .build.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          JAVA_BUILD_ENABLED=${JAVA_BUILD_ENABLED:-false}
+          RAW_NODE_BUILD_COMMANDS=$(yq e -r '.node_build.commands // ""' "$CONFIG_FILE" | tr -d '\r')
+          NODE_BUILD_COMMANDS=$(printf '%s\n' "$RAW_NODE_BUILD_COMMANDS" | sed -E 's/^[[:space:]]*-[[:space:]]*//' | sed '/^[[:space:]]*$/d' | sed '/^[[:space:]]*#/d')
+
+          if [ "$NODE_BUILD_ENABLED" = "true" ] && [ -z "$NODE_BUILD_COMMANDS" ]; then
+            echo "❌ 错误：node_build.enabled=true 时必须配置 node_build.commands"
+            exit 1
+          fi
+
+          if [ "$NODE_BUILD_ENABLED" = "true" ] && [ -z "$NODE_VERSION" ]; then
+            echo "❌ 错误：node_build.enabled=true 时必须配置 nodejs.version"
+            exit 1
+          fi
+
+          echo "build-enabled=$NODE_BUILD_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "java-build-enabled=$JAVA_BUILD_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "node-version=$NODE_VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "build-commands<<EOF"
+            echo "$NODE_BUILD_COMMANDS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "🧩 Node Build Enabled: [$NODE_BUILD_ENABLED]"
+          echo "📦 Node Version: [${NODE_VERSION:-<skip>}]"
+          echo "☕ Java Build Enabled: [$JAVA_BUILD_ENABLED]"
+          echo "🔨 Node Build Commands: [${NODE_BUILD_COMMANDS:-<skip>}]"
+
+      - name: 设置 Node 环境
+        if: steps.node-build-config.outputs.build-enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node-build-config.outputs.node-version }}
+          check-latest: true
+
+      - name: 检查 Node 版本
+        if: steps.node-build-config.outputs.build-enabled == 'true'
+        run: |
+          echo "📦 ===== 版本信息 ====="
+          echo "Node.js: $(node --version)"
+          echo "npm: $(npm --version)"
+          echo "pnpm: $(pnpm --version 2>/dev/null || echo '未安装')"
+          echo "========================"
+
+      - name: 执行 Node 构建命令
+        if: steps.node-build-config.outputs.build-enabled == 'true'
+        run: |
+          set -euo pipefail
+
+          echo "🔨 开始执行 Node 构建流程..."
+          echo ""
+          echo "📋 ===== 构建命令 ====="
+          echo "${{ steps.node-build-config.outputs.build-commands }}"
+          echo "========================"
+          echo ""
+
+          BUILD_SCRIPT=$(mktemp)
+          LOG_FILE=$(mktemp)
+          printf '%s\n' "${{ steps.node-build-config.outputs.build-commands }}" > "$BUILD_SCRIPT"
+
+          # 通过 bash -euo pipefail 执行脚本，并将输出记录到日志中用于二次校验
+          if ! bash -euo pipefail "$BUILD_SCRIPT" 2>&1 | tee "$LOG_FILE"; then
+            echo "❌ Node 构建命令执行失败（非零退出码）"
+            exit 1
+          fi
+
+          echo ""
+          echo "✅ Node 构建流程完成"
+
+      - name: 设置镜像标签
+        id: set-tag
+        if: steps.node-build-config.outputs.build-enabled == 'true' && steps.node-build-config.outputs.java-build-enabled != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DATE=$(date -u +%Y%m%d)
+          TODAY_START=$(date -u +%Y-%m-%d)T00:00:00Z
+          ALL_RUNS=$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            "/repos/${{ github.repository }}/actions/workflows/cicd.yml/runs?created=>=${TODAY_START}" \
+            --jq '.total_count // 0')
+          BUILD_NUM=$ALL_RUNS
+          IMAGE_TAG="${DATE}.${BUILD_NUM}"
+          echo "image-tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "🏷️ Image Tag: $IMAGE_TAG (Today's build #${BUILD_NUM})"
+
+      - name: 读取 Docker 构建配置
+        id: build-config
+        if: steps.node-build-config.outputs.build-enabled == 'true' && steps.node-build-config.outputs.java-build-enabled != 'true'
+        run: |
+          set -euo pipefail
+
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          DEPLOY_ENABLED=$(yq e -r '.deploy.enabled // "false"' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          SHOULD_DEPLOY=${DEPLOY_ENABLED:-false}
+          HELM_ENABLED=$(yq e -r '(.helm.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          KUBECTL_ENABLED=$(yq e -r '(.kubectl.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          DOCKERFILE_PATH=$(yq e -r '.docker.dockerfile_path // ""' "$CONFIG_FILE" | tr -d '\r')
+          DOCKERFILE_PATH=${DOCKERFILE_PATH:-./Dockerfile-web}
+          DOCKER_BUILD_ARGS=$(yq e -r '.docker.build_args // ""' "$CONFIG_FILE" | tr -d '\r')
+
+          echo "should-deploy=$SHOULD_DEPLOY" >> "$GITHUB_OUTPUT"
+          echo "helm-enabled=$HELM_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "kubectl-enabled=$KUBECTL_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "dockerfile-path=$DOCKERFILE_PATH" >> "$GITHUB_OUTPUT"
+          {
+            echo "build-args<<EOF"
+            echo "$DOCKER_BUILD_ARGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 获取 ACR 凭据
+        id: acr-creds
+        if: steps.node-build-config.outputs.build-enabled == 'true' && steps.node-build-config.outputs.java-build-enabled != 'true'
+        uses: onewo-dtc/github-actions-java/actions/acr-credentials@v1
+        with:
+          instance-id: "cri-s1r38yf7apathr4n"
+          region: "cn-shenzhen"
+          ram-role-name: "allow-ecs-access-acr-sts"
+
+      - name: Node Job 构建并推送 Docker 镜像
+        id: build-push
+        if: steps.node-build-config.outputs.build-enabled == 'true' && steps.node-build-config.outputs.java-build-enabled != 'true'
+        uses: onewo-dtc/github-actions-java/actions/docker-build-push-acr@v1
+        with:
+          acr-registry: ${{ steps.acr-creds.outputs.acr-registry }}
+          acr-username: ${{ steps.acr-creds.outputs.acr-username }}
+          acr-password: ${{ steps.acr-creds.outputs.acr-password }}
+          image-name: ${{ needs.read-config.outputs['deploy-env'] }}/${{ github.repository_owner }}/${{ github.event.repository.name }}
+          image-tag: ${{ steps.set-tag.outputs.image-tag }}
+          dockerfile: ${{ steps.build-config.outputs.dockerfile-path }}
+          context: "."
+          build-args: ${{ steps.build-config.outputs.build-args }}
+
+  java-build:
+    needs: [read-config]
+    name: Java 环境构建
+    if: needs.read-config.result == 'success' && needs.read-config.outputs['java-build-enabled'] == 'true'
+    runs-on:
+      group: package
+      labels: [self-hosted, java, aliyun, hk]
+    outputs:
+      build-enabled: ${{ steps.java-build-config.outputs.build-enabled }}
+      node-build-enabled: ${{ steps.java-build-config.outputs.node-build-enabled }}
+      image-name: ${{ steps.build-push.outputs.image-full-name }}
+      image-tag: ${{ steps.set-tag.outputs.image-tag }}
+      should-deploy: ${{ steps.build-config.outputs.should-deploy }}
+      helm-enabled: ${{ steps.build-config.outputs.helm-enabled }}
+      kubectl-enabled: ${{ steps.build-config.outputs.kubectl-enabled }}
+      deploy-env: ${{ needs.read-config.outputs['deploy-env'] }}
+    steps:
+      - name: 清空工作区目录
+        run: rm -rf ${{ github.workspace }}/{*,.[!.]*,..?*}
+
+      - name: 重新拉代码
+        uses: actions/checkout@v6.0.2
+        with:
+          clean: true
+
+      - name: 读取 Java 构建配置
+        id: java-build-config
+        run: |
+          set -euo pipefail
+
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          JAVA_BUILD_ENABLED=$(yq e -r '(.mvn_build.enabled // .maven.enabled // .build.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          JAVA_BUILD_ENABLED=${JAVA_BUILD_ENABLED:-false}
+          NODE_BUILD_ENABLED=$(yq e -r '(.node_build.enabled // .nodejs.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          NODE_BUILD_ENABLED=${NODE_BUILD_ENABLED:-false}
+
+          JDK_VERSION=""
+          MAVEN_VERSION=""
+          JAVA_BUILD_COMMANDS=""
+
+          if [ "$JAVA_BUILD_ENABLED" = "true" ]; then
+            JDK_VERSION=$(yq e -r '.jdk.version // ""' "$CONFIG_FILE" | tr -d '[:space:]\r')
+            MAVEN_VERSION=$(yq e -r '.maven.version // ""' "$CONFIG_FILE" | tr -d '[:space:]\r')
+            RAW_JAVA_BUILD_COMMANDS=$(yq e -r '.mvn_build.commands // .build.commands // ""' "$CONFIG_FILE" | tr -d '\r')
+            JAVA_BUILD_COMMANDS=$(printf '%s\n' "$RAW_JAVA_BUILD_COMMANDS" | sed -E 's/^[[:space:]]*-[[:space:]]*//' | sed '/^[[:space:]]*$/d' | sed '/^[[:space:]]*#/d')
+
+            if [ -z "$JDK_VERSION" ]; then
+              echo "❌ 错误：mvn_build.enabled=true 时必须配置 jdk.version"
+              exit 1
+            fi
+            if [ -z "$MAVEN_VERSION" ]; then
+              echo "❌ 错误：mvn_build.enabled=true 时必须配置 maven.version"
+              exit 1
+            fi
+            if [ -z "$JAVA_BUILD_COMMANDS" ]; then
+              echo "❌ 错误：mvn_build.enabled=true 时必须配置 mvn_build.commands"
+              exit 1
+            fi
+          fi
+
+          echo "build-enabled=$JAVA_BUILD_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "node-build-enabled=$NODE_BUILD_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "jdk-version=$JDK_VERSION" >> "$GITHUB_OUTPUT"
+          echo "maven-version=$MAVEN_VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "build-commands<<EOF"
+            echo "$JAVA_BUILD_COMMANDS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "☕ Java Build Enabled: [$JAVA_BUILD_ENABLED]"
+          echo "🧩 Node Build Enabled: [$NODE_BUILD_ENABLED]"
+          echo "📦 JDK Version: [${JDK_VERSION:-<skip>}]"
+          echo "📦 Maven Version: [${MAVEN_VERSION:-<skip>}]"
+          echo "🔨 Java Build Commands: [${JAVA_BUILD_COMMANDS:-<skip>}]"
+          if [ "$JAVA_BUILD_ENABLED" != "true" ]; then
+            echo "ℹ️ java环境构建跳过"
+          fi
+
+      - name: 设置 Java 和 Maven 环境
+        if: steps.java-build-config.outputs.build-enabled == 'true'
+        run: |
+          set -euo pipefail
+
+          echo "🔍 当前用户: $(whoami)"
+          echo "🔍 /opt 目录权限:"
+          ls -ld /opt
+          echo ""
+
+          echo "🔗 创建软链接..."
+          ln -snf /opt/${{ steps.java-build-config.outputs.jdk-version }} /opt/jdk 2>&1 || echo "⚠️ 创建 JDK 软链接失败"
+          ln -snf /opt/apache-maven-${{ steps.java-build-config.outputs.maven-version }} /opt/maven 2>&1 || echo "⚠️ 创建 Maven 软链接失败"
+
+          echo "🔍 检查软链接是否存在:"
+          ls -l /opt/jdk /opt/maven 2>&1 || echo "❌ 软链接不存在"
+          echo ""
+
+          echo "🧪 测试完整路径:"
+          /opt/${{ steps.java-build-config.outputs.jdk-version }}/bin/java -version
+          echo ""
+
+          export PATH=/opt/${{ steps.java-build-config.outputs.jdk-version }}/bin:/opt/apache-maven-${{ steps.java-build-config.outputs.maven-version }}/bin:$PATH
+          echo "🌍 PATH: $PATH"
+          echo ""
+
+          echo "☕ Java 版本:"
+          java -version
+          echo ""
+          echo "📦 Maven 版本:"
+          mvn -version
+          echo ""
+
+      - name: 执行 Java 构建命令
+        if: steps.java-build-config.outputs.build-enabled == 'true'
+        run: |
+          set -euo pipefail
+
+          echo "🔨 开始执行 Java 构建流程..."
+          echo ""
+          echo "📋 ===== 构建命令 ====="
+          echo "${{ steps.java-build-config.outputs.build-commands }}"
+          echo "========================"
+          echo ""
+
+          BUILD_SCRIPT=$(mktemp)
+          LOG_FILE=$(mktemp)
+          printf '%s\n' "${{ steps.java-build-config.outputs.build-commands }}" > "$BUILD_SCRIPT"
+
+          # 通过 bash -euo pipefail 执行脚本，并将输出记录到日志中用于二次校验
+          if ! bash -euo pipefail "$BUILD_SCRIPT" 2>&1 | tee "$LOG_FILE"; then
+            echo "❌ Java 构建命令执行失败（非零退出码）"
+            exit 1
+          fi
+
+          echo ""
+          echo "✅ Java 构建流程完成"
+
+      - name: 设置镜像标签
+        id: set-tag
+        if: steps.java-build-config.outputs.build-enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DATE=$(date -u +%Y%m%d)
+          TODAY_START=$(date -u +%Y-%m-%d)T00:00:00Z
+          ALL_RUNS=$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            "/repos/${{ github.repository }}/actions/workflows/cicd.yml/runs?created=>=${TODAY_START}" \
+            --jq '.total_count // 0')
+          BUILD_NUM=$ALL_RUNS
+          IMAGE_TAG="${DATE}.${BUILD_NUM}"
+          echo "image-tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "🏷️ Image Tag: $IMAGE_TAG (Today's build #${BUILD_NUM})"
+
+      - name: 读取 Docker 构建配置
+        id: build-config
+        if: steps.java-build-config.outputs.build-enabled == 'true'
+        run: |
+          set -euo pipefail
+
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          DEPLOY_ENABLED=$(yq e -r '.deploy.enabled // "false"' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          SHOULD_DEPLOY=${DEPLOY_ENABLED:-false}
+          HELM_ENABLED=$(yq e -r '(.helm.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          KUBECTL_ENABLED=$(yq e -r '(.kubectl.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          DOCKERFILE_PATH=$(yq e -r '.docker.dockerfile_path // ""' "$CONFIG_FILE" | tr -d '\r')
+          DOCKERFILE_PATH=${DOCKERFILE_PATH:-./Dockerfile-web}
+          DOCKER_BUILD_ARGS=$(yq e -r '.docker.build_args // ""' "$CONFIG_FILE" | tr -d '\r')
+
+          echo "should-deploy=$SHOULD_DEPLOY" >> "$GITHUB_OUTPUT"
+          echo "helm-enabled=$HELM_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "kubectl-enabled=$KUBECTL_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "dockerfile-path=$DOCKERFILE_PATH" >> "$GITHUB_OUTPUT"
+          {
+            echo "build-args<<EOF"
+            echo "$DOCKER_BUILD_ARGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 获取 ACR 凭据
+        id: acr-creds
+        if: steps.java-build-config.outputs.build-enabled == 'true'
+        uses: onewo-dtc/github-actions-java/actions/acr-credentials@v1
+        with:
+          instance-id: "cri-s1r38yf7apathr4n"
+          region: "cn-shenzhen"
+          ram-role-name: "allow-ecs-access-acr-sts"
+
+      - name: Java Job 构建并推送 Docker 镜像
+        id: build-push
+        if: steps.java-build-config.outputs.build-enabled == 'true'
+        uses: onewo-dtc/github-actions-java/actions/docker-build-push-acr@v1
+        with:
+          acr-registry: ${{ steps.acr-creds.outputs.acr-registry }}
+          acr-username: ${{ steps.acr-creds.outputs.acr-username }}
+          acr-password: ${{ steps.acr-creds.outputs.acr-password }}
+          image-name: ${{ needs.read-config.outputs['deploy-env'] }}/${{ github.repository_owner }}/${{ github.event.repository.name }}
+          image-tag: ${{ steps.set-tag.outputs.image-tag }}
+          dockerfile: ${{ steps.build-config.outputs.dockerfile-path }}
+          context: "."
+          build-args: ${{ steps.build-config.outputs.build-args }}
+
+  pure-docker-build-push:
+    needs: [read-config]
+    name: 纯 Docker 构建并推送
+    if: needs.read-config.result == 'success' && needs.read-config.outputs['java-build-enabled'] != 'true' && needs.read-config.outputs['node-build-enabled'] != 'true'
+    runs-on:
+      group: package
+      labels: [self-hosted, java, aliyun, hk]
+    outputs:
+      image-name: ${{ steps.build-push.outputs.image-full-name }}
+      image-tag: ${{ steps.set-tag.outputs.image-tag }}
+      should-deploy: ${{ steps.build-config.outputs.should-deploy }}
+      helm-enabled: ${{ steps.build-config.outputs.helm-enabled }}
+      kubectl-enabled: ${{ steps.build-config.outputs.kubectl-enabled }}
+      deploy-env: ${{ needs.read-config.outputs['deploy-env'] }}
+    steps:
+      - name: 清空工作区目录
+        run: rm -rf ${{ github.workspace }}/{*,.[!.]*,..?*}
+
+      - name: 重新拉代码
+        uses: actions/checkout@v6.0.2
+        with:
+          clean: true
+
+      - name: 设置镜像标签
+        id: set-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DATE=$(date -u +%Y%m%d)
+          TODAY_START=$(date -u +%Y-%m-%d)T00:00:00Z
+          ALL_RUNS=$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            "/repos/${{ github.repository }}/actions/workflows/cicd.yml/runs?created=>=${TODAY_START}" \
+            --jq '.total_count // 0')
+          BUILD_NUM=$ALL_RUNS
+          IMAGE_TAG="${DATE}.${BUILD_NUM}"
+          echo "image-tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "🏷️ Image Tag: $IMAGE_TAG (Today's build #${BUILD_NUM})"
+
+      - name: 读取 Docker 构建配置
+        id: build-config
+        run: |
+          set -euo pipefail
+
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          DEPLOY_ENABLED=$(yq e -r '.deploy.enabled // "false"' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          SHOULD_DEPLOY=${DEPLOY_ENABLED:-false}
+          HELM_ENABLED=$(yq e -r '(.helm.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          KUBECTL_ENABLED=$(yq e -r '(.kubectl.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          DOCKERFILE_PATH=$(yq e -r '.docker.dockerfile_path // ""' "$CONFIG_FILE" | tr -d '\r')
+          DOCKERFILE_PATH=${DOCKERFILE_PATH:-./Dockerfile-web}
+          DOCKER_BUILD_ARGS=$(yq e -r '.docker.build_args // ""' "$CONFIG_FILE" | tr -d '\r')
+
+          echo "ℹ️ 当前模式：mvn_build=false 且 node_build=false，执行纯 Docker build & push"
+          echo "should-deploy=$SHOULD_DEPLOY" >> "$GITHUB_OUTPUT"
+          echo "helm-enabled=$HELM_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "kubectl-enabled=$KUBECTL_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "dockerfile-path=$DOCKERFILE_PATH" >> "$GITHUB_OUTPUT"
+          {
+            echo "build-args<<EOF"
+            echo "$DOCKER_BUILD_ARGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 获取 ACR 凭据
+        id: acr-creds
+        uses: onewo-dtc/github-actions-java/actions/acr-credentials@v1
+        with:
+          instance-id: "cri-s1r38yf7apathr4n"
+          region: "cn-shenzhen"
+          ram-role-name: "allow-ecs-access-acr-sts"
+
+      - name: 纯 Docker 构建并推送镜像
+        id: build-push
+        uses: onewo-dtc/github-actions-java/actions/docker-build-push-acr@v1
+        with:
+          acr-registry: ${{ steps.acr-creds.outputs.acr-registry }}
+          acr-username: ${{ steps.acr-creds.outputs.acr-username }}
+          acr-password: ${{ steps.acr-creds.outputs.acr-password }}
+          image-name: ${{ needs.read-config.outputs['deploy-env'] }}/${{ github.repository_owner }}/${{ github.event.repository.name }}
+          image-tag: ${{ steps.set-tag.outputs.image-tag }}
+          dockerfile: ${{ steps.build-config.outputs.dockerfile-path }}
+          context: "."
+          build-args: ${{ steps.build-config.outputs.build-args }}
+
+  job-for-deploy:
+    needs: [read-config, node-build, java-build, pure-docker-build-push]
+    # 只在需要部署时运行，并且 node/java/pure 三者至少一个构建成功
+    if: |
+      always() &&
+      needs.read-config.result == 'success' &&
+      needs.read-config.outputs['should-deploy-job'] == 'true' &&
+      (needs.node-build.result == 'success' || needs.java-build.result == 'success' || needs.pure-docker-build-push.result == 'success')
+    environment:
+      name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy_env || needs.read-config.outputs['deploy-env'] }}
+    runs-on:
+      group: package
+      labels: [self-hosted, aliyun, hk]
+    steps:
+      - name: clean workspace
+        run: rm -rf ${{ github.workspace }}/{*,.[!.]*,..?*}
+      - name: Checkout code
+        uses: actions/checkout@v6.0.2
+        with:
+          clean: true
+
+      - name: run pre_deploy_commands
+        run: |
+          set -euo pipefail
+
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          PRE_DEPLOY_COMMANDS_ENABLED=$(yq e -r '.pre_deploy_commands.enabled // "false"' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          RAW_PRE_DEPLOY_COMMANDS=$(yq e -r '.pre_deploy_commands.commands // ""' "$CONFIG_FILE" | tr -d '\r')
+
+          PRE_DEPLOY_COMMANDS_ENABLED=${PRE_DEPLOY_COMMANDS_ENABLED:-false}
+
+          echo "🔍 pre_deploy_commands 配置："
+          echo "  PRE_DEPLOY_COMMANDS_ENABLED='$PRE_DEPLOY_COMMANDS_ENABLED'"
+
+          if [ "$PRE_DEPLOY_COMMANDS_ENABLED" != "true" ]; then
+            echo "ℹ️ 已关闭 pre_deploy_commands（pre_deploy_commands.enabled=false）"
+            exit 0
+          fi
+
+          if [ -z "$(printf '%s' "$RAW_PRE_DEPLOY_COMMANDS" | tr -d '[:space:]')" ]; then
+            echo "❌ 错误：pre_deploy_commands.enabled=true 但未配置 pre_deploy_commands.commands"
+            exit 1
+          fi
+
+          SCRIPT_FILE=$(mktemp)
+          printf '%s\n' "$RAW_PRE_DEPLOY_COMMANDS" > "$SCRIPT_FILE"
+
+          echo "------ pre_deploy_commands 命令详情 ------"
+          cat "$SCRIPT_FILE"
+          echo "-----------------------------------"
+
+          bash -euo pipefail "$SCRIPT_FILE"
+
+      - name: 【调试】检查部署条件
+        run: |
+          echo "🔍 调试信息："
+          echo "Event: ${{ github.event_name }}"
+          echo "Action Type: ${{ needs.read-config.outputs['action-type'] }}"
+          echo "Should Deploy Job: ${{ needs.read-config.outputs['should-deploy-job'] }}"
+          echo "Node build result: ${{ needs.node-build.result }}"
+          echo "Java build result: ${{ needs.java-build.result }}"
+          echo "Pure docker build result: ${{ needs.pure-docker-build-push.result }}"
+          echo "Should deploy(java): ${{ needs.java-build.outputs['should-deploy'] }}"
+          echo "Should deploy(node): ${{ needs.node-build.outputs['should-deploy'] }}"
+          echo "Should deploy(pure): ${{ needs.pure-docker-build-push.outputs['should-deploy'] }}"
+          echo "Image tag(java): ${{ needs.java-build.outputs['image-tag'] }}"
+          echo "Image tag(node): ${{ needs.node-build.outputs['image-tag'] }}"
+          echo "Image tag(pure): ${{ needs.pure-docker-build-push.outputs['image-tag'] }}"
+
+      - name: 确定镜像标签
+        id: image-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 优先使用 java-build 的输出，其次使用 node-build 的输出
+          if [ -n "${{ needs.java-build.outputs['image-tag'] }}" ]; then
+            IMAGE_TAG="${{ needs.java-build.outputs['image-tag'] }}"
+            echo "📦 使用 Java job 构建的镜像标签: $IMAGE_TAG"
+          elif [ -n "${{ needs.node-build.outputs['image-tag'] }}" ]; then
+            IMAGE_TAG="${{ needs.node-build.outputs['image-tag'] }}"
+            echo "📦 使用 Node job 构建的镜像标签: $IMAGE_TAG"
+          elif [ -n "${{ needs.pure-docker-build-push.outputs['image-tag'] }}" ]; then
+            IMAGE_TAG="${{ needs.pure-docker-build-push.outputs['image-tag'] }}"
+            echo "📦 使用 Pure Docker job 构建的镜像标签: $IMAGE_TAG"
+          else
+            # 生成默认标签（使用 workflow 文件名）
+            DATE=$(date -u +%Y%m%d)
+            TODAY_START=$(date -u +%Y-%m-%d)T00:00:00Z
+            ALL_RUNS=$(gh api \
+              -H "Accept: application/vnd.github+json" \
+              "/repos/${{ github.repository }}/actions/workflows/cicd.yml/runs?created=>=${TODAY_START}" \
+              --jq '.total_count // 0')
+            BUILD_NUM=$ALL_RUNS
+            IMAGE_TAG="${DATE}.${BUILD_NUM}"
+            echo "📦 使用默认镜像标签: $IMAGE_TAG"
+          fi
+          echo "image-tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: 读取部署配置
+        id: deploy-config
+        run: |
+          set -euo pipefail
+
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          HELM_ENABLED=$(yq e -r '(.helm.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          KUBECTL_ENABLED=$(yq e -r '(.kubectl.enabled // false) | tostring' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+
+          echo "helm-enabled=$HELM_ENABLED" >> "$GITHUB_OUTPUT"
+          echo "kubectl-enabled=$KUBECTL_ENABLED" >> "$GITHUB_OUTPUT"
+
+          echo "⛵ Helm Enabled: [$HELM_ENABLED]"
+          echo "📄 Kubectl Enabled: [$KUBECTL_ENABLED]"
+          if [ "$HELM_ENABLED" != "true" ] && [ "$KUBECTL_ENABLED" != "true" ]; then
+            echo "⚠️ helm.enabled=false 且 kubectl.enabled=false，本次仅构建镜像，不执行部署"
+          fi
+
+      - name: 准备 KUBECONFIG
+        if: ${{ fromJSON(steps.deploy-config.outputs.helm-enabled || 'false') || fromJSON(steps.deploy-config.outputs.kubectl-enabled || 'false') }}
+        env:
+          KUBECONFIG: ${{ github.run_id }}.kubeconfig
+          KUBECONFIG_SECRET: ${{ secrets.KUBECONFIG }}
+        run: |
+          printf '%s' "$KUBECONFIG_SECRET" | base64 -d > ${KUBECONFIG}
+          if [ ! -s ${KUBECONFIG} ]; then
+            echo "❌ Error: Failed to decode KUBECONFIG or file is empty"
+            exit 1
+          fi
+
+          chmod 600 ${KUBECONFIG}
+          echo "✅ KUBECONFIG 解码成功"
+          ls -l ${KUBECONFIG}
+
+      - name: run helm
+        if: ${{ fromJSON(steps.deploy-config.outputs.helm-enabled || 'false') }}
+        env:
+          KUBECONFIG: ${{ github.run_id }}.kubeconfig
+          IMAGE_TAG: ${{ steps.image-tag.outputs.image-tag }}
+          IMAGE_NAME: ${{ needs.read-config.outputs['deploy-env'] }}/${{ github.repository_owner }}/${{ github.event.repository.name }}
+        run: |
+          # 从配置文件读取 Helm 配置
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          # 解析 Helm 配置（清除所有不可见字符）
+          echo "🔍 开始解析 Helm 配置..."
+
+          RELEASE_NAME=$(yq e -r '.helm.release_name // ""' "$CONFIG_FILE" | tr -d '\r')
+          CHART_PATH=$(yq e -r '.helm.chart_path // ""' "$CONFIG_FILE" | tr -d '\r')
+          NAMESPACE=$(yq e -r '.helm.namespace // ""' "$CONFIG_FILE" | tr -d '\r')
+          VALUES_FILE=$(yq e -r '.helm.values_file // ""' "$CONFIG_FILE" | tr -d '\r')
+          REGISTER=$(yq e -r '.helm.register // ""' "$CONFIG_FILE" | tr -d '\r')
+          CANARY=$(yq e -r '.helm.canary // ""' "$CONFIG_FILE" | tr -d '\r')
+          FLAGS=$(yq e -r '.helm.flags // ""' "$CONFIG_FILE" | tr -d '\r')
+
+          echo "🔍 解析结果："
+          echo "  RELEASE_NAME='$RELEASE_NAME'"
+          echo "  CHART_PATH='$CHART_PATH'"
+          echo "  NAMESPACE='$NAMESPACE'"
+
+          # 验证必填字段
+          if [ -z "$RELEASE_NAME" ]; then
+            echo "❌ 错误：配置文件缺少 helm.release_name"
+            exit 1
+          fi
+          if [ -z "$CHART_PATH" ]; then
+            echo "❌ 错误：配置文件缺少 helm.chart_path"
+            exit 1
+          fi
+          if [ -z "$NAMESPACE" ]; then
+            echo "❌ 错误：配置文件缺少 helm.namespace"
+            exit 1
+          fi
+          if [ -z "$REGISTER" ]; then
+            echo "❌ 错误：配置文件缺少 helm.register"
+            exit 1
+          fi
+
+          echo "📝 从配置文件读取 Helm 配置"
+          echo "Release: $RELEASE_NAME"
+          echo "Chart: $CHART_PATH"
+          echo "Namespace: $NAMESPACE"
+          echo "Values: $VALUES_FILE"
+          echo "Register: $REGISTER"
+          echo "Canary: $CANARY"
+          echo "Flags: $FLAGS"
+
+          # 打印 Helm 命令
+          echo "------ Helm 命令详情 ------"
+          echo "helm upgrade \"$RELEASE_NAME\" \"$CHART_PATH\" --namespace \"$NAMESPACE\" --set imageName=\"${IMAGE_NAME}\" --set register=\"${REGISTER}\" --set canary=\"${CANARY}\" --set imageTag=\"${IMAGE_TAG}\" -f \"$VALUES_FILE\" $FLAGS"
+          echo "---------------------------"
+
+          # 执行 Helm 部署
+          helm upgrade --install "$RELEASE_NAME" \
+            "$CHART_PATH" \
+            --namespace "$NAMESPACE" \
+            --set imageName="${IMAGE_NAME}" \
+            --set register="${REGISTER}" \
+            --set canary="${CANARY}" \
+            --set imageTag="${IMAGE_TAG}" \
+            -f "$VALUES_FILE" \
+            $FLAGS
+
+      - name: run kubectl apply
+        if: ${{ fromJSON(steps.deploy-config.outputs.kubectl-enabled || 'false') }}
+        env:
+          KUBECONFIG: ${{ github.run_id }}.kubeconfig
+          IMAGE_TAG: ${{ steps.image-tag.outputs.image-tag }}
+          IMAGE_NAME: ${{ needs.read-config.outputs['deploy-env'] }}/${{ github.repository_owner }}/${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+
+          CONFIG_FILE=".cicd-config-${{ needs.read-config.outputs['deploy-env'] }}.yml"
+          if [ ! -f "$CONFIG_FILE" ]; then
+            echo "❌ 错误：配置文件 $CONFIG_FILE 不存在"
+            exit 1
+          fi
+
+          echo "🔍 开始解析 kubectl 配置..."
+
+          MANIFEST_PATH=$(yq e -r '.kubectl.manifest_path // ""' "$CONFIG_FILE" | tr -d '\r')
+          NAMESPACE=$(yq e -r '.kubectl.namespace // ""' "$CONFIG_FILE" | tr -d '\r')
+          APPLY_ENABLED=$(yq e -r '.kubectl.apply_enabled // "true"' "$CONFIG_FILE" | tr -d '[:space:]\r' | tr '[:upper:]' '[:lower:]')
+          APPLY_ENABLED=${APPLY_ENABLED:-true}
+
+          echo "🔍 解析结果："
+          echo "  MANIFEST_PATH='$MANIFEST_PATH'"
+          echo "  NAMESPACE='$NAMESPACE'"
+          echo "  APPLY_ENABLED='$APPLY_ENABLED'"
+
+          if [ "$APPLY_ENABLED" != "true" ]; then
+            echo "ℹ️ 已关闭 kubectl apply（kubectl.apply_enabled=false）"
+            exit 0
+          fi
+
+          echo "📝 从配置文件读取 kubectl 配置"
+          echo "Manifest: ${MANIFEST_PATH:-<未设置>}"
+          echo "Namespace: ${NAMESPACE:-<未设置>}"
+          echo "Apply Enabled: $APPLY_ENABLED"
+          echo "Image: prod-ali-pkg.onewo.com/${IMAGE_NAME}:${IMAGE_TAG}"
+
+          RENDER_DIR=$(mktemp -d)
+          RENDER_PATH="$RENDER_DIR/manifests"
+
+          render_file() {
+            local src="$1"
+            local dst="$2"
+            awk '{
+              gsub(/\$\{IMAGE_NAME\}/, ENVIRON["IMAGE_NAME"]);
+              gsub(/\$\{IMAGE_TAG\}/, ENVIRON["IMAGE_TAG"]);
+              print
+            }' "$src" > "$dst"
+          }
+
+          if [ "$APPLY_ENABLED" = "true" ]; then
+            if [ -z "$MANIFEST_PATH" ]; then
+              echo "❌ 错误：配置文件缺少 kubectl.manifest_path"
+              exit 1
+            fi
+
+            if [ ! -e "$MANIFEST_PATH" ]; then
+              echo "❌ 错误：kubectl.manifest_path 指定的文件或目录不存在: $MANIFEST_PATH"
+              exit 1
+            fi
+
+            if [ -d "$MANIFEST_PATH" ]; then
+              mkdir -p "$RENDER_PATH"
+              cp -R "$MANIFEST_PATH"/. "$RENDER_PATH"/
+              find "$RENDER_PATH" -type f \( -name '*.yml' -o -name '*.yaml' \) | while read -r f; do
+                tmp_file="${f}.tmp"
+                render_file "$f" "$tmp_file"
+                mv "$tmp_file" "$f"
+              done
+            else
+              mkdir -p "$RENDER_PATH"
+              target_file="$RENDER_PATH/$(basename "$MANIFEST_PATH")"
+              render_file "$MANIFEST_PATH" "$target_file"
+            fi
+          fi
+
+          if [ "$APPLY_ENABLED" = "true" ]; then
+            UNRESOLVED=$(grep -R -n -E '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$RENDER_PATH" --include='*.yml' --include='*.yaml' || true)
+            if [ -n "$UNRESOLVED" ]; then
+              echo "❌ 错误：发现未替换的变量占位符（\${...}），终止发布"
+              echo "$UNRESOLVED"
+              exit 1
+            fi
+          fi
+
+          if [ "$APPLY_ENABLED" = "true" ]; then
+            if [ -n "$NAMESPACE" ]; then
+              echo "------ kubectl 命令详情 ------"
+              echo "kubectl apply -n \"$NAMESPACE\" -f \"$RENDER_PATH\""
+              echo "-----------------------------"
+              kubectl apply -n "$NAMESPACE" -f "$RENDER_PATH"
+            else
+              echo "------ kubectl 命令详情 ------"
+              echo "kubectl apply -f \"$RENDER_PATH\""
+              echo "-----------------------------"
+              kubectl apply -f "$RENDER_PATH"
+            fi
+          else
+            echo "ℹ️ 已关闭 kubectl apply（kubectl.apply_enabled=false）"
+          fi
